@@ -3,7 +3,14 @@ import type { OrcaRuntimeService } from '../../runtime/orca-runtime'
 import type { RpcDispatcher } from '../../runtime/rpc/dispatcher'
 import { ORCHESTRATION_CONTRACT_VERSION } from '../../../shared/orchestration/orchestration-runtime-capabilities'
 import { parseOrcaSessionAddress } from '../../../shared/agent-session/identity/orca-session-address'
-import type { SlackIntakeBotPort } from '../../../shared/fork/slack-intake/slack-intake-handoff'
+import { botOfAddress } from '../../../shared/bot-roster'
+import {
+  SLACK_INTAKE_CHAT_CLOSED,
+  SLACK_INTAKE_CHAT_UNREACHABLE,
+  type SlackIntakeBotPort
+} from '../../../shared/fork/slack-intake/slack-intake-handoff'
+import { botOfSession } from '../../bots/bot-session-tabs'
+import { botChatMailReach } from '../../runtime/rpc/methods/bots-chat-reach'
 import {
   errorCode,
   jsonRecord,
@@ -26,6 +33,29 @@ export function sentChatId(result: unknown): string | null {
   return parseOrcaSessionAddress(jsonString(message.to_handle))
 }
 
+/** Asked before each send: Orca refuses mail for a closed chat, except that it takes it, unread, into
+ *  the mailbox of a Run the chat coordinated. A chat that is not the bot's is left to the send. */
+async function assertChatTakesMail(
+  runtime: OrcaRuntimeService,
+  botName: string,
+  chatId: string
+): Promise<void> {
+  const bot = botOfAddress(runtime.bots.list(), botName)
+  if (!bot) {
+    return
+  }
+  const { kind } = await botChatMailReach(runtime, bot, chatId)
+  if (kind === 'closed') {
+    throw new SlackIntakeHandoffError(SLACK_INTAKE_CHAT_CLOSED, `${botName}: chat ${chatId} closed`)
+  }
+  if (kind === 'unavailable' && botOfSession(runtime.bots, chatId)?.id === bot.id) {
+    throw new SlackIntakeHandoffError(
+      SLACK_INTAKE_CHAT_UNREACHABLE,
+      `${botName}: chat ${chatId} cannot be reached`
+    )
+  }
+}
+
 /**
  * `orca orchestration send --to bot:<name> [--chat <id>|new] --type handoff`, dispatched in process
  * on this runtime with the CLI's identity (as plugins call runtime methods): no subprocess, no cloud.
@@ -36,6 +66,9 @@ export function createSlackIntakeBotPort(runtime: OrcaRuntimeService): SlackInta
   return {
     botNames: () => runtime.bots.list().map((bot) => bot.name),
     send: async ({ bot, chatId, subject, body }) => {
+      if (chatId) {
+        await assertChatTakesMail(runtime, bot, chatId)
+      }
       if (!dispatcher) {
         // Loaded on first use: the method registry itself loads this feature's RPC methods.
         const [{ RpcDispatcher: Dispatcher }, { DEFAULT_RPC_DISPATCH_CONFIG }] = await Promise.all([

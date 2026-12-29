@@ -237,7 +237,13 @@ built before schedules sends no `plan`; clients then show the fixed interval.
     a thread inside the DM, that thread is added too.
 - **Which chat** (`threadChats` in the state). The first message of a group goes with
   `--chat new`, and the chat it lands in is remembered; later messages of the group go to it. When
-  the remembered chat is gone (`bot_chat_not_found`), a new chat is started.
+  the remembered chat is gone (`bot_chat_not_found`), was closed, or cannot be reached (such as a
+  `/clear` whose next session is unknown), a new chat is started at once, the group moves to it, and
+  the recent row says why. Upstream's `botChatMailReach` is asked before each send, because Orca
+  accepts mail for a closed chat that coordinated a Run, into that Run's mailbox, which nobody
+  reads. A chat that closes after that check is refused with `session_caller_not_live` before
+  anything is stored, so the new chat's copy is the only one. Closing the tab of a chat Orca keeps
+  running in the background does not close the chat.
   - **Channel thread:** one chat per Slack thread (`<channel>/<thread ts>`), kept for 30 quiet days.
   - **DM or group DM:** one chat per conversation (`<channel>`), its threads included, so DM
     messages don't each open a chat. The chat is reused while the conversation stays active: after
@@ -388,6 +394,7 @@ pnpm test src/shared/fork/slack-intake/slack-intake.test.ts
 pnpm test src/shared/fork/slack-intake/slack-intake-relay.test.ts
 pnpm test src/renderer/src/fork/slack-intake/SlackIntakeSettingsGroup.test.tsx
 pnpm test src/main/fork/slack-intake/slack-intake-bot-port.test.ts
+pnpm test src/main/fork/slack-intake/slack-intake-closed-chat.test.ts
 pnpm test src/shared/fork/slack-intake/slack-intake-archive.test.ts
 pnpm test src/main/fork/slack-intake/slack-intake-chat-archive-port.test.ts
 pnpm test src/shared/fork/slack-intake/slack-intake-schedule.test.ts
@@ -409,6 +416,10 @@ only the picked host's runtime. `slack-intake-bot-port.test.ts` sends through up
 `orchestration.send` on a test runtime with a bot: a new chat, the same chat again, `bot_not_found`,
 and a new chat when the remembered one is gone. It is what fails if a release sync changes the
 receipt or the refusal codes the hand-off reads.
+`slack-intake-closed-chat.test.ts` runs the hand-off queue on the same runtime, for the default bot
+and a watch: a closed chat (also one that coordinated a Run), one that closes during the send, and
+an unverifiable `/clear` each lead to one new chat that later messages continue in, each message
+stored once.
 `slack-intake-archive.test.ts` covers the archive rules (3 days; Home, not a bot chat, running,
 Needs you or unreadable items, recent activity keep it), archive before delete, a failed delete
 or a chat that woke keeping the chat and no archive file, the 90-day cleanup, and the pointer in
