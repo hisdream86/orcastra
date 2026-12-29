@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { slackMessageSkipReason } from '../../../shared/fork/slack-intake/slack-intake-poller'
+import { slackMessageSkipReason } from '../../../shared/fork/slack-intake/slack-intake-handoff-queue'
 import { SlackWebApi, type SlackFetch } from './slack-web-api'
 
 const respond =

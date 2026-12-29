@@ -6,9 +6,13 @@ import type {
   SlackReadApi,
   SlackSearchHit
 } from './slack-intake-message'
-import type { SlackHandOffResult } from './slack-intake-poller'
+import type { SlackHandOffResult } from './slack-intake-handoff-queue'
 import { normalizeSlackIntakeSettings, type SlackIntakeSettings } from './slack-intake-settings'
-import { EMPTY_SLACK_INTAKE_STATE, type SlackIntakeState } from './slack-intake-state'
+import {
+  compareSlackTs,
+  EMPTY_SLACK_INTAKE_STATE,
+  type SlackIntakeState
+} from './slack-intake-state'
 
 /** Shared fixtures for the Slack intake tests. */
 
@@ -105,6 +109,9 @@ export function fakeApi(parts: {
   dms?: { id: string; type: 'im' | 'mpim' }[]
   history?: Record<string, SlackRawMessage[]>
   botUsers?: string[]
+  /** Channel id -> its messages, newest first; `pageSize` to a page (default: all). */
+  channels?: Record<string, SlackRawMessage[]>
+  pageSize?: number
 }): SlackReadApi & { calls: string[] } {
   const calls: string[] = []
   return {
@@ -125,6 +132,23 @@ export function fakeApi(parts: {
       calls.push(`history ${channelId} from ${oldestTs}`)
       return parts.history?.[channelId] ?? []
     },
+    channelPage: async (channelId, { oldestTs, latestTs, cursor }) => {
+      calls.push(`page ${channelId} ${oldestTs}..${latestTs}${cursor ? ` at ${cursor}` : ''}`)
+      const inRange = (parts.channels?.[channelId] ?? [])
+        .filter(
+          (entry) =>
+            compareSlackTs(entry.ts, oldestTs) >= 0 && compareSlackTs(entry.ts, latestTs) <= 0
+        )
+        .sort((left, right) => compareSlackTs(right.ts, left.ts))
+      const from = Number(cursor ?? 0)
+      const to = from + (parts.pageSize ?? 200)
+      return {
+        messages: inRange.slice(from, to),
+        nextCursor: to < inRange.length ? String(to) : null
+      }
+    },
+    userName: async () => null,
+    channelName: async () => null,
     isBotUser: async (userId) => {
       calls.push(`users.info ${userId}`)
       return parts.botUsers?.includes(userId) ?? false

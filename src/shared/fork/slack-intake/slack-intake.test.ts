@@ -6,7 +6,8 @@ import {
   slackIntakeHandoffMail,
   type SlackIntakeBotPort
 } from './slack-intake-handoff'
-import { runSlackIntakeTick, SLACK_INTAKE_MAX_ATTEMPTS } from './slack-intake-poller'
+import { SLACK_INTAKE_MAX_ATTEMPTS } from './slack-intake-handoff-queue'
+import { runSlackIntakeTick } from './slack-intake-poller'
 import {
   applySlackIntakeSettingsPatch,
   normalizeSlackIntakeSettings

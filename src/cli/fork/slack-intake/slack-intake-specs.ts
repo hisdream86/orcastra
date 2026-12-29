@@ -1,4 +1,8 @@
 import type { CommandSpec } from '../../discovery/command-spec'
+import {
+  FORK_SLACK_INTAKE_WATCH_SPECS,
+  SLACK_INTAKE_WATCH_FLAG_HELP
+} from './slack-intake-watch-specs'
 import { CLI_GLOBAL_FLAGS as GLOBAL_FLAGS } from '../../../shared/cli/cli-argument-boundary'
 
 const HOST_NOTE =
@@ -96,7 +100,8 @@ export const FORK_SLACK_INTAKE_SPECS: CommandSpec[] = [
     usage: 'orca slack-intake poll [--json]',
     allowedFlags: [...GLOBAL_FLAGS],
     notes: ['Only the process running the poller can poll; a rate-limit backoff still applies.']
-  }
+  },
+  ...FORK_SLACK_INTAKE_WATCH_SPECS
 ]
 
 const FLAG_HELP: Record<string, string> = {
@@ -118,5 +123,9 @@ const FLAG_HELP: Record<string, string> = {
 }
 
 export function forkSlackIntakeFlagHelp(command: string, flag: string): string | undefined {
-  return command.startsWith('slack-intake ') ? FLAG_HELP[flag] : undefined
+  return command.startsWith('slack-intake watch ')
+    ? SLACK_INTAKE_WATCH_FLAG_HELP[flag]
+    : command.startsWith('slack-intake ')
+      ? FLAG_HELP[flag]
+      : undefined
 }

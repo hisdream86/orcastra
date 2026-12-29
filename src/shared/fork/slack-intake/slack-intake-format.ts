@@ -40,8 +40,8 @@ export function slackMessageText(message: JsonRecord): string {
   return [...blocks.flatMap(blockTexts), ...attachmentTexts].filter(Boolean).join('\n')
 }
 
-/** Slack mrkdwn to plain text: `<url|label>` -> label, `<#C1|eng>` -> #eng, entities decoded. */
-export function slackPlainText(text: string, keepUserMentions = false): string {
+/** Slack mrkdwn to plain text: `<url|label>` -> label (or `label (url)` with `keepLinks`), `<#C1|eng>` -> #eng, entities decoded. */
+export function slackPlainText(text: string, keepUserMentions = false, keepLinks = false): string {
   return text
     .replace(/<@([UW][A-Z0-9]+)(?:\|([^>]*))?>/g, (_m, id: string, name?: string) =>
       keepUserMentions ? `@${name || id}` : ''
@@ -52,7 +52,7 @@ export function slackPlainText(text: string, keepUserMentions = false): string {
     )
     .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/g, '@$1')
     .replace(/<!subteam\^[A-Z0-9]+(?:\|([^>]*))?>/g, (_m, name?: string) => name ?? '@group')
-    .replace(/<((?:https?|mailto):[^|>]+)\|([^>]+)>/g, '$2')
+    .replace(/<((?:https?|mailto):[^|>]+)\|([^>]+)>/g, keepLinks ? '$2 ($1)' : '$2')
     .replace(/<((?:https?|mailto):[^>]+)>/g, '$1')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -82,7 +82,10 @@ const MESSAGE_TEXT_LIMIT = 2_000
 export function formatSlackMessage(message: SlackMessage): string {
   const who = message.userName || (message.userId ? `<@${message.userId}>` : 'unknown')
   const text = slackPlainText(message.text, true).trim()
-  const bounded = text.length > MESSAGE_TEXT_LIMIT ? `${text.slice(0, MESSAGE_TEXT_LIMIT)}…` : text
+  const bounded =
+    text.length > MESSAGE_TEXT_LIMIT
+      ? `${text.slice(0, MESSAGE_TEXT_LIMIT)}\u2026 (shortened)`
+      : text
   return `[${who}] ${bounded}`
 }
 

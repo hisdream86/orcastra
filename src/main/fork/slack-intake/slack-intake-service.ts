@@ -1,4 +1,3 @@
-import { readFile, rm, writeFile } from 'node:fs/promises'
 import {
   handOffSlackMessage,
   SLACK_INTAKE_DM_HISTORY_MESSAGES,
@@ -13,11 +12,18 @@ import { SlackIntakeDetector } from '../../../shared/fork/slack-intake/slack-int
 import {
   readSlackIntakeSettings,
   readSlackIntakeState,
-  slackIntakeLockPath,
-  writeFileAtomic,
   writeSlackIntakeState
 } from '../../../shared/fork/slack-intake/slack-intake-files'
 import { runSlackIntakeTick } from '../../../shared/fork/slack-intake/slack-intake-poller'
+import type { SlackIntakeHandOff } from '../../../shared/fork/slack-intake/slack-intake-handoff-queue'
+import type { SlackIntakeSettings } from '../../../shared/fork/slack-intake/slack-intake-settings'
+import { failedWatchHealth } from '../../../shared/fork/slack-intake/slack-intake-watch-health'
+import { runSlackIntakeWatchTick } from '../../../shared/fork/slack-intake/slack-intake-watch-poller'
+import {
+  isOpenSlackWatchChat,
+  slackIntakeWatchWake
+} from '../../../shared/fork/slack-intake/slack-intake-watch-windows'
+import { SlackIntakeLock } from './slack-intake-lock'
 import {
   isSlackIntakeArchiveSweepDue,
   runSlackIntakeArchiveSweep,
@@ -25,7 +31,6 @@ import {
 } from '../../../shared/fork/slack-intake/slack-intake-archive'
 import type { SlackIntakePollerStatus } from '../../../shared/fork/slack-intake/slack-intake-status'
 import type { SlackIntakeState } from '../../../shared/fork/slack-intake/slack-intake-state'
-import { errorCode } from '../../../shared/fork/slack-intake/slack-intake-json'
 import { slackIntakeWake } from '../../../shared/fork/slack-intake/slack-intake-schedule'
 import { slackIntakePlanWithHolidays } from './slack-intake-holiday-calendar'
 import { readSlackIntakeToken } from './slack-intake-token-store'
@@ -45,31 +50,28 @@ export type SlackIntakeServiceDeps = {
   now?: () => number
 }
 
+const isTransient = (error: unknown): boolean => error instanceof SlackRateLimitedError
+
 function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 500)
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return errorCode(error) === 'EPERM'
-  }
 }
 
 /** One poller per profile: the process holding `fork-slack-intake.lock` polls; others stay idle. */
 export class SlackIntakeService {
   private timer: ReturnType<typeof setTimeout> | null = null
   private ticking: Promise<void> | null = null
-  private lockHeld = false
+  /** Settings changed during a tick, which read the old ones: look again right after it. */
+  private wakeAgain = false
+  private readonly lock: SlackIntakeLock
   private enabled = false
   private stopped = false
   private forceNext = false
   /** Rotation cursors and caches live as long as the token they read with. */
   private detector: { token: string; detector: SlackIntakeDetector } | null = null
 
-  constructor(private readonly deps: SlackIntakeServiceDeps) {}
+  constructor(private readonly deps: SlackIntakeServiceDeps) {
+    this.lock = new SlackIntakeLock(deps.userDataPath)
+  }
 
   private now(): number {
     return this.deps.now?.() ?? Date.now()
@@ -86,24 +88,33 @@ export class SlackIntakeService {
       clearTimeout(this.timer)
       this.timer = null
     }
-    void this.releaseLock()
+    void this.lock.release()
   }
 
   /** Keeps a headless host from idling out while it is the active poller. */
   keepsHostBusy(): boolean {
-    return this.enabled && this.lockHeld && !this.stopped
+    return this.enabled && this.lock.held && !this.stopped
   }
 
   pollerStatus(): SlackIntakePollerStatus {
     if (this.stopped) {
       return 'not-started'
     }
-    return this.enabled && this.lockHeld ? 'running' : 'idle'
+    return this.enabled && this.lock.held ? 'running' : 'idle'
   }
 
   /** Re-read settings soon, e.g. after Settings or the CLI changed them. */
   wake(): void {
-    this.schedule(0)
+    if (this.ticking) {
+      this.wakeAgain = true
+    } else {
+      this.schedule(0)
+    }
+  }
+
+  /** The bots on this runtime, by name. */
+  botNames(): string[] | null {
+    return this.deps.port.botNames?.() ?? null
   }
 
   /** Polls now, ignoring the interval and schedule (not a rate-limit backoff); resolves when the tick ends. */
@@ -135,6 +146,9 @@ export class SlackIntakeService {
     if (!this.ticking) {
       this.ticking = this.runTick().finally(() => {
         this.ticking = null
+        if (this.wakeAgain) {
+          this.schedule(0)
+        }
       })
     }
     return this.ticking
@@ -144,14 +158,17 @@ export class SlackIntakeService {
     const { userDataPath } = this.deps
     let nextAt = this.now() + IDLE_RECHECK_MS
     let state: SlackIntakeState | null = null
+    let settings: SlackIntakeSettings | null = null
+    let reading: 'watches' | 'rest' = 'rest'
+    this.wakeAgain = false
     try {
-      const settings = await readSlackIntakeSettings(userDataPath)
+      settings = await readSlackIntakeSettings(userDataPath)
       this.enabled = settings.enabled
       if (!settings.enabled) {
-        await this.releaseLock()
+        await this.lock.release()
         return
       }
-      if (!(await this.acquireLock())) {
+      if (!(await this.lock.acquire())) {
         return
       }
       state = await readSlackIntakeState(userDataPath)
@@ -171,15 +188,26 @@ export class SlackIntakeService {
         nowMs: now,
         force
       })
-      nextAt = wake.nextAt
-      if (!wake.poll) {
+      const watchWake = slackIntakeWatchWake({
+        watches: settings.watches,
+        reads: state.watchReads,
+        maxAgeHours: settings.maxAgeHours,
+        intervalSeconds: settings.pollIntervalSeconds,
+        lastWatchPollAt: state.lastWatchPollAt,
+        backoffUntil: state.backoffUntil,
+        nowMs: now,
+        force
+      })
+      nextAt = Math.min(wake.nextAt, watchWake.nextAt)
+      if (!wake.poll && !watchWake.poll) {
         return
       }
       const token = await readSlackIntakeToken(userDataPath).catch(() => null)
       if (!token || !settings.ownerUserId) {
         state = {
           ...state,
-          lastPollAt: now,
+          lastPollAt: wake.poll ? now : state.lastPollAt,
+          lastWatchPollAt: watchWake.poll ? now : state.lastWatchPollAt,
           lastError: 'No Slack token saved. Set one with `orca slack-intake token set`.',
           nextPollAt: nextAt
         }
@@ -187,7 +215,6 @@ export class SlackIntakeService {
         return
       }
       const api = new SlackWebApi(token, this.deps.fetch)
-      const isTransient = (error: unknown) => error instanceof SlackRateLimitedError
       if (this.detector?.token !== token) {
         this.detector = {
           token,
@@ -203,53 +230,42 @@ export class SlackIntakeService {
         state = saved
         await writeSlackIntakeState(userDataPath, saved)
       }
-      const result = await runSlackIntakeTick({
+      const queue = {
         settings,
-        state,
         nowMs: now,
-        detect: (input) => detector.detect(input),
-        handOff: async (message, chatId, archivePath) => {
-          // Context is best effort, except that a rate limit ends the tick.
-          const read = (request: Promise<SlackMessage[]>): Promise<SlackMessage[]> =>
-            request.catch((error) => {
-              if (isTransient(error)) {
-                throw error
-              }
-              return []
-            })
-          const direct = isSlackDirectConversation(message)
-          const inThread = message.threadTs !== message.ts
-          const [thread, recent] = await Promise.all([
-            !direct || inThread
-              ? read(api.threadMessages(message.channelId, message.threadTs))
-              : Promise.resolve([]),
-            direct
-              ? read(
-                  api.recentHistory(message.channelId, message.ts, SLACK_INTAKE_DM_HISTORY_MESSAGES)
-                )
-              : Promise.resolve([])
-          ])
-          return handOffSlackMessage({
-            message,
-            context: { thread, recent },
-            bot: settings.handoffBot,
-            chatId,
-            archivePath,
-            port: this.deps.port
-          })
-        },
+        handOff: this.handOff(api, settings.handoffBot),
         save,
         isTransient
-      })
-      let done = result.state
+      }
+      let done = state
+      if (watchWake.poll) {
+        reading = 'watches'
+        const watched = await runSlackIntakeWatchTick({
+          ...queue,
+          state: done,
+          detect: (input) => detector.detectWatches(input)
+        })
+        done = watched.state
+      }
+      if (wake.poll) {
+        reading = 'rest'
+        const polled = await runSlackIntakeTick({
+          ...queue,
+          state: done,
+          detect: (input) => detector.detect(input)
+        })
+        done = polled.state
+      }
       const archive = this.deps.archive
       if (archive && isSlackIntakeArchiveSweepDue(done, now)) {
+        const { watches, teamUrl } = settings
         done = await runSlackIntakeArchiveSweep({
           state: done,
           nowMs: now,
-          teamUrl: settings.teamUrl,
+          teamUrl,
           root: archive.root,
           port: archive.port,
+          isOpen: (key) => isOpenSlackWatchChat(key, watches, now),
           save
         })
       }
@@ -257,14 +273,21 @@ export class SlackIntakeService {
     } catch (error) {
       const now = this.now()
       const limited = error instanceof SlackRateLimitedError
-      if (limited) {
-        nextAt = now + error.retryAfterSeconds * 1000
-      }
+      // A failed watch pass skipped the rest, which is then still due: look again soon.
+      nextAt = limited
+        ? now + error.retryAfterSeconds * 1000
+        : reading === 'watches'
+          ? now + IDLE_RECHECK_MS
+          : nextAt
       const current = state ?? (await readSlackIntakeState(userDataPath))
       await writeSlackIntakeState(userDataPath, {
         ...current,
-        lastPollAt: now,
-        lastError: message(error),
+        ...(reading === 'watches'
+          ? {
+              lastWatchPollAt: now,
+              watchHealth: failedWatchHealth(current, settings?.watches ?? [], now, message(error))
+            }
+          : { lastPollAt: now, lastError: message(error) }),
         nextPollAt: nextAt,
         backoffUntil: limited ? nextAt : current.backoffUntil
       }).catch(() => undefined)
@@ -273,51 +296,36 @@ export class SlackIntakeService {
     }
   }
 
-  private async acquireLock(): Promise<boolean> {
-    const file = slackIntakeLockPath(this.deps.userDataPath)
-    const mine = JSON.stringify({ pid: process.pid })
-    try {
-      await writeFile(file, mine, { flag: 'wx' })
-      this.lockHeld = true
-      return true
-    } catch (error) {
-      if (errorCode(error) !== 'EEXIST') {
-        this.lockHeld = false
-        return false
-      }
-    }
-    let holder: number | null = null
-    try {
-      holder = Number(JSON.parse(await readFile(file, 'utf8')).pid) || null
-    } catch {
-      holder = null
-    }
-    if (holder === process.pid) {
-      this.lockHeld = true
-      return true
-    }
-    if (holder !== null && isAlive(holder)) {
-      this.lockHeld = false
-      return false
-    }
-    // A stale lock from a process that exited without releasing it.
-    await writeFileAtomic(file, mine)
-    this.lockHeld = true
-    return true
-  }
-
-  private async releaseLock(): Promise<void> {
-    if (!this.lockHeld) {
-      return
-    }
-    this.lockHeld = false
-    const file = slackIntakeLockPath(this.deps.userDataPath)
-    try {
-      if (Number(JSON.parse(await readFile(file, 'utf8')).pid) === process.pid) {
-        await rm(file, { force: true })
-      }
-    } catch {
-      // Already gone.
+  private handOff(api: SlackWebApi, defaultBot: string): SlackIntakeHandOff {
+    // Context is best effort, except that a rate limit ends the tick.
+    const read = (request: Promise<SlackMessage[]>): Promise<SlackMessage[]> =>
+      request.catch((error) => {
+        if (isTransient(error)) {
+          throw error
+        }
+        return []
+      })
+    return async (message, chatId, archivePath, route) => {
+      const direct = isSlackDirectConversation(message)
+      const inThread = message.threadTs !== message.ts
+      const [thread, recent] = await Promise.all([
+        // A watched channel's new message is its own whole context.
+        inThread || (!direct && !route)
+          ? read(api.threadMessages(message.channelId, message.threadTs, route !== null))
+          : Promise.resolve([]),
+        direct && !route
+          ? read(api.recentHistory(message.channelId, message.ts, SLACK_INTAKE_DM_HISTORY_MESSAGES))
+          : Promise.resolve([])
+      ])
+      return handOffSlackMessage({
+        message,
+        context: { thread, recent },
+        bot: route?.watch.bot ?? defaultBot,
+        chatId,
+        archivePath,
+        route,
+        port: this.deps.port
+      })
     }
   }
 }

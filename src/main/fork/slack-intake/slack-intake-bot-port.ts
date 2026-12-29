@@ -34,6 +34,7 @@ export function sentChatId(result: unknown): string | null {
 export function createSlackIntakeBotPort(runtime: OrcaRuntimeService): SlackIntakeBotPort {
   let dispatcher: RpcDispatcher | null = null
   return {
+    botNames: () => runtime.bots.list().map((bot) => bot.name),
     send: async ({ bot, chatId, subject, body }) => {
       if (!dispatcher) {
         // Loaded on first use: the method registry itself loads this feature's RPC methods.

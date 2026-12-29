@@ -1,18 +1,12 @@
 import type {
-  SlackBotIdentity,
-  SlackChannelType,
   SlackDirectConversation,
   SlackRawMessage,
   SlackReadApi,
   SlackSearchHit
 } from '../../../shared/fork/slack-intake/slack-intake-message'
-import {
-  isSlackBlockOnlyMessage,
-  slackMessageText,
-  type SlackMessage
-} from '../../../shared/fork/slack-intake/slack-intake-format'
-import { isSlackTs, slackTsSeconds } from '../../../shared/fork/slack-intake/slack-intake-state'
-import { parseSlackThreadUrl } from '../../../shared/fork/slack/slack-thread-url'
+import type { SlackMessage } from '../../../shared/fork/slack-intake/slack-intake-format'
+import { rawMessages, toSearchHit } from './slack-web-messages'
+import { slackTsSeconds } from '../../../shared/fork/slack-intake/slack-intake-state'
 import {
   jsonArray,
   jsonRecord,
@@ -95,8 +89,14 @@ export class SlackWebApi implements SlackReadApi {
     return { userId, teamUrl: typeof body.url === 'string' ? body.url : null }
   }
 
-  /** Newest first, page by page, until a page reaches past `oldestSeconds` (at most `maxPages`). */
-  async search(query: string, oldestSeconds: number, maxPages: number): Promise<SlackSearchHit[]> {
+  /** Newest first, page by page, until a page reaches past `oldestSeconds` or the hits are `enough`
+   *  (at most `maxPages`). */
+  async search(
+    query: string,
+    oldestSeconds: number,
+    maxPages: number,
+    enough?: (hits: readonly SlackSearchHit[]) => boolean
+  ): Promise<SlackSearchHit[]> {
     const hits: SlackSearchHit[] = []
     for (let page = 1; page <= maxPages; page += 1) {
       const body = await this.call('search.messages', {
@@ -114,6 +114,7 @@ export class SlackWebApi implements SlackReadApi {
       const reachedOldest = matches.some((hit) => slackTsSeconds(hit.ts) < oldestSeconds)
       if (
         reachedOldest ||
+        enough?.(hits) ||
         matches.length === 0 ||
         page >= (Number(jsonRecord(messages.paging).pages) || 1)
       ) {
@@ -123,15 +124,45 @@ export class SlackWebApi implements SlackReadApi {
     return hits
   }
 
-  async replies(channelId: string, threadTs: string, oldestTs: string): Promise<SlackRawMessage[]> {
-    const body = await this.call('conversations.replies', {
+  async replies(
+    channelId: string,
+    threadTs: string,
+    oldestTs: string,
+    maxPages = 1
+  ): Promise<SlackRawMessage[]> {
+    const messages: SlackRawMessage[] = []
+    let cursor: string | null = null
+    for (let page = 0; page < maxPages; page += 1) {
+      const body = await this.call('conversations.replies', {
+        channel: channelId,
+        ts: threadTs,
+        oldest: oldestTs,
+        inclusive: 'true',
+        limit: '200',
+        ...(cursor ? { cursor } : {})
+      })
+      messages.push(...rawMessages(body.messages))
+      cursor = nextCursor(body)
+      if (!cursor) {
+        break
+      }
+    }
+    return messages
+  }
+
+  async channelPage(
+    channelId: string,
+    range: { oldestTs: string; latestTs: string; cursor: string | null }
+  ): Promise<{ messages: SlackRawMessage[]; nextCursor: string | null }> {
+    const body = await this.call('conversations.history', {
       channel: channelId,
-      ts: threadTs,
-      oldest: oldestTs,
+      oldest: range.oldestTs,
+      latest: range.latestTs,
       inclusive: 'true',
-      limit: '200'
+      limit: '200',
+      ...(range.cursor ? { cursor: range.cursor } : {})
     })
-    return rawMessages(body.messages)
+    return { messages: rawMessages(body.messages), nextCursor: nextCursor(body) }
   }
 
   /** The owner's DMs and group DMs, up to 1000. */
@@ -151,7 +182,7 @@ export class SlackWebApi implements SlackReadApi {
           conversations.push({ id: channel.id, type: channel.is_mpim === true ? 'mpim' : 'im' })
         }
       }
-      cursor = jsonString(jsonRecord(body.response_metadata).next_cursor) ?? ''
+      cursor = nextCursor(body) ?? ''
       if (!cursor) {
         break
       }
@@ -187,118 +218,39 @@ export class SlackWebApi implements SlackReadApi {
     return jsonRecord(body.user).is_bot === true
   }
 
-  /** The whole thread, root first, for the hand-off. */
-  async threadMessages(channelId: string, threadTs: string, limit = 200): Promise<SlackMessage[]> {
+  async userName(userId: string): Promise<string | null> {
+    const user = jsonRecord((await this.call('users.info', { user: userId })).user)
+    const profile = jsonRecord(user.profile)
+    return (
+      jsonString(profile.display_name) ?? jsonString(profile.real_name) ?? jsonString(user.name)
+    )
+  }
+
+  async channelName(channelId: string): Promise<string | null> {
+    const body = await this.call('conversations.info', { channel: channelId })
+    return jsonString(jsonRecord(body.channel).name)
+  }
+
+  /** The whole thread, root first, for the hand-off; `whole` adds attachments, blocks and files. */
+  async threadMessages(
+    channelId: string,
+    threadTs: string,
+    whole = false
+  ): Promise<SlackMessage[]> {
     const body = await this.call('conversations.replies', {
       channel: channelId,
       ts: threadTs,
-      limit: String(limit)
+      limit: '200'
     })
-    return rawMessages(body.messages).map(({ ts, userId, userName, text }) => ({
-      ts,
-      userId,
-      userName,
-      text
+    return rawMessages(body.messages).map((message) => ({
+      ts: message.ts,
+      userId: message.userId,
+      userName: message.userName ?? (whole ? (message.bot?.name ?? null) : null),
+      text: whole ? (message.content ?? message.text) : message.text
     }))
   }
 }
 
-function hasAppMarkers(message: JsonRecord): boolean {
-  return (
-    typeof message.bot_id === 'string' ||
-    typeof message.app_id === 'string' ||
-    (message.bot_profile !== undefined && message.bot_profile !== null)
-  )
-}
-
-/** A bot identity posted it. A person posting through an app with their own token keeps their own
- *  `user` beside the app's `bot_id`, as does an app posting as its bot user; see `viaApp`. */
-function isBotMessage(message: JsonRecord): boolean {
-  return message.subtype === 'bot_message' || (!jsonString(message.user) && hasAppMarkers(message))
-}
-
-/** Search drops app markers, so a block-built message with a person as `user` counts as via an app too. */
-function isViaApp(message: JsonRecord): boolean {
-  return (
-    !isBotMessage(message) &&
-    Boolean(jsonString(message.user)) &&
-    (hasAppMarkers(message) || isSlackBlockOnlyMessage(message))
-  )
-}
-
-function botIdentity(message: JsonRecord): SlackBotIdentity | null {
-  const profile = jsonRecord(message.bot_profile)
-  const id = jsonString(message.bot_id) ?? jsonString(profile.id)
-  return id ? { id, name: jsonString(profile.name), postsAs: jsonString(message.username) } : null
-}
-
-/** Membership and channel-setting notices: nobody wrote these to the owner. */
-const NOTICE_SUBTYPES: readonly unknown[] = [
-  'channel_join',
-  'channel_leave',
-  'group_join',
-  'group_leave',
-  'channel_topic',
-  'channel_purpose',
-  'channel_name',
-  'channel_archive',
-  'channel_unarchive',
-  'pinned_item',
-  'unpinned_item'
-]
-
-function toRawMessage(raw: unknown): SlackRawMessage | null {
-  const message = jsonRecord(raw)
-  if (!isSlackTs(message.ts) || NOTICE_SUBTYPES.includes(message.subtype)) {
-    return null
-  }
-  const profile = jsonRecord(message.user_profile)
-  const name = profile.display_name || profile.real_name || message.username
-  return {
-    ts: message.ts,
-    threadTs: isSlackTs(message.thread_ts) ? message.thread_ts : null,
-    userId: jsonString(message.user),
-    userName: typeof name === 'string' && name ? name : null,
-    isBot: isBotMessage(message),
-    viaApp: isViaApp(message),
-    bot: botIdentity(message),
-    text: slackMessageText(message)
-  }
-}
-
-function rawMessages(value: unknown): SlackRawMessage[] {
-  return jsonArray(value)
-    .map(toRawMessage)
-    .filter((message): message is SlackRawMessage => message !== null)
-}
-
-function channelTypeOf(channel: JsonRecord): SlackChannelType {
-  return channel.is_mpim === true ? 'mpim' : channel.is_im === true ? 'im' : 'channel'
-}
-
-function toSearchHit(raw: unknown): SlackSearchHit | null {
-  const match = jsonRecord(raw)
-  const channel = jsonRecord(match.channel)
-  const channelId = typeof channel.id === 'string' ? channel.id : null
-  if (!channelId || !isSlackTs(match.ts)) {
-    return null
-  }
-  const permalink = typeof match.permalink === 'string' ? match.permalink : null
-  // Reply permalinks name their root in ?thread_ts=; a root's permalink names itself.
-  const threadTs = (permalink ? parseSlackThreadUrl(permalink)?.threadTs : null) ?? match.ts
-  const channelType = channelTypeOf(channel)
-  return {
-    channelId,
-    channelName:
-      channelType === 'channel' && typeof channel.name === 'string' ? channel.name : null,
-    channelType,
-    ts: match.ts,
-    threadTs,
-    userId: jsonString(match.user),
-    userName: jsonString(match.username),
-    isBot: isBotMessage(match),
-    viaApp: isViaApp(match),
-    text: slackMessageText(match),
-    permalink
-  }
+function nextCursor(body: JsonRecord): string | null {
+  return jsonString(jsonRecord(body.response_metadata).next_cursor)
 }

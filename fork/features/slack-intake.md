@@ -47,7 +47,7 @@ Rules for all three:
 - **Floor:** nothing older than the max age (24 h), or than when intake first started, is handed
   off. The first start begins from now.
 - **Dedupe:** per `<channel>/<ts>`, across kinds. A message found as several kinds is handed off
-  once, labelled mention, else dm, else thread-reply. A ledger of handled keys makes the overlaps
+  once, labelled channel, else mention, else dm, else thread-reply. A ledger of handled keys makes the overlaps
   safe.
 - **Order:** oldest first, at most 5 hand-offs per tick.
 - **Failures:** a failed hand-off stops the tick, so nothing passes it. It is retried next tick and
@@ -93,6 +93,74 @@ Limits of the thread-reply approach, all deterministic:
   recently can wait one full rotation (for example 150 DMs: 15 ticks).
 - Replies inside DM threads are found only when the owner took part in that thread (history
   returns top-level messages).
+
+### Channel watches
+
+A **watch** hands every new message of some channels to a chosen bot during set time windows, for
+example while the owner is on call and alerts, almost all of them bot messages, must reach a bot.
+Without watches nothing here runs. Another program sets the windows (from a calendar, say); intake
+has no calendar integration.
+
+```sh
+orca slack-intake watch set oncall --channels C0000000001,C0000000002 --bot 'Example bot'
+orca slack-intake watch windows oncall \
+  --windows 2027-01-15T09:00:00+09:00/2027-01-15T18:00:00+09:00,2027-01-16T09:00:00+09:00/2027-01-16T18:00:00+09:00
+orca slack-intake watch windows oncall --windows ''   # no windows: the watch rests
+orca slack-intake watch list                          # each takes --json
+orca slack-intake watch remove oncall
+```
+
+- **Settings:** `watches` in the settings file: `id`, `channelIds`, `bot`, `windows` (`start` and
+  `end`, stored in UTC, start included, end not). At most 20 watches, 20 channels and 200 windows
+  each. `watch set` adds a watch or changes the parts it names; `watch windows` replaces the whole
+  list. A bad value (no offset, an end not after its start, an unknown bot, a channel name for an id)
+  is refused, never dropped. Settings writes are serialized, so a program and a person can both
+  write. With `--json`, `set` and `windows` print `result.watch`, `list` and `remove`
+  `result.watches`.
+- **Idempotent:** a window is known by its start. Setting the same windows again, or moving only an
+  end, repeats no hand-off and keeps the window's chat. A moved start is a new window with a new
+  chat, but the ledger still keeps its messages from going twice.
+- **Read:** `conversations.history` for each channel of an open window, bots' messages included, from
+  the window's start (within the max age, even when intake or the watch was set later) or from where
+  it was read through, less 60 s. Left out: the owner's own messages and membership and
+  channel-setting notices. `--exclude` does not apply here, since an alert bot may be on that list.
+- **Paging:** 200 messages a page, 5 pages a channel per pass. Slack returns the newest page first,
+  so a range is handed off only once it is read whole; a longer one, or one cut by a rate limit,
+  carries on at its cursor. A restart reads the range again.
+- **The end:** nothing posted at or after a window's end is read. Messages from before it that were
+  not read yet still are: the poller reads the window to its end once more, a minute after it closes,
+  and also after downtime (within the max age). Then the watch rests by itself.
+- **Which bot:** the window a message was posted in decides; else a window open now, so everything
+  found in a watched channel during a window, mentions included, goes to the watch's bot. Outside a
+  window a mention there goes to the default bot as always. A top-level message search finds in a
+  window is left to the channel read, which has its whole content, unless that read fails. When two
+  watches (or two overlapping windows) claim a message, the first in the list (or to start) gets it.
+- **Dedupe:** the same ledger, per `<channel>/<ts>` across kinds. A message only passed over before
+  (a bot's mention) is still handed off when a later watch covers it (`skipped` in the state).
+- **Chat:** one per watch and window (`watch:<id>@<window start>` in `threadChats`), oldest message
+  first, at most 20 hand-offs per watch and pass. It is not archived while its window is open.
+- **Content:** kind `channel`. The watch, window, channel, ts, time, permalink, author (name with bot
+  id, or user id), `mentions_owner: yes` when it names the owner, then text, blocks (sections,
+  fields, lists, tables, link buttons), attachments (title, text, fields, links, footer) and file
+  names, with link URLs kept. Past 12000 characters it is cut and says so.
+- **Threads:** a watched channel's threads never count toward the 30 most recent, in or out of a
+  window, and the participation search pages past the owner's posts there (up to 10 pages) so they do
+  not use up its 200 messages either. The 45 most recent are followed apart, 15 per pass: every
+  minute while a window is open, else on the rest's schedule. People's new replies go to the watch's
+  bot, in the window's chat while one is open, else in one chat per thread. Bots' and the owner's own
+  replies are dropped without a row.
+- **Isolation:** the default bot and each watch have their own queue. One stops at its own failed
+  hand-off (5 attempts, as above) while the others carry on; the mention watermark waits for the
+  oldest message still pending for any of them.
+- **Interval:** while a window is open its channels are read every `pollIntervalSeconds`, whatever the
+  schedule says, and at once at a window's start. The other kinds keep their own schedule and call
+  limits. A 429 from either holds both, without moving the other's next poll.
+- **Status:** `status` and `watch list` show each watch's channels, bot, open and next window, last
+  read and last error (`watches` in `--json`). Channel hand-offs are in the recent rows, at most 20
+  of the 50. The Settings group shows those rows, but has no controls for watches.
+- **Names:** Slack's history gives ids only. A channel's name comes from search hits or
+  `conversations.info` (optional scopes `channels:read`, `groups:read`), an author's from
+  `users.info`; without them the id is shown.
 
 ### Schedule
 
@@ -257,6 +325,7 @@ the bot's sidebar. At most once an hour, after a tick, the poller sweeps them:
 
 - **Data**, all in the profile's userData: `fork-slack-intake-settings.json` (no secrets),
   `fork-slack-intake-state.json` (watermark, start, ledger, read-through points, thread chats,
+  watch reads and health,
   unreadable channels, archive counts and pointers, rate-limit backoff, recent outcomes),
   `fork-slack-intake-holidays.json` (cached Korean public holiday dates, when fetched, last error),
   `fork-slack-intake-token.json` (sealed), `fork-slack-intake.lock`. Archives are outside the profile, in the server user's
@@ -265,12 +334,12 @@ the bot's sidebar. At most once an hour, after a tick, the poller sweeps them:
 
 ## Layout
 
-| Layer    | Directory                             | Contents                                                                                                                                                                                                       |
-| -------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| shared   | `src/shared/fork/slack-intake/`       | Settings, schedule and wake decision, holiday ICS parsing and cache rules, state, messages and detection, poller tick, hand-off text and chat reuse over a port, files, chat archive sweep and Markdown, tests |
-| main     | `src/main/fork/slack-intake/`         | Slack Web API client, sealed token store, holiday calendar fetch, bot port, chat archive port, service loop and lock, control, RPC methods                                                                     |
-| renderer | `src/renderer/src/fork/slack-intake/` | Settings group, schedule row, host RPC client, host scope context, search entry, own string catalog (`locales/en.json`)                                                                                        |
-| cli      | `src/cli/fork/slack-intake/`          | Specs, flag help, handlers and handler group for `orca slack-intake`                                                                                                                                           |
+| Layer    | Directory                             | Contents                                                                                                                                                                                                                                                                   |
+| -------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| shared   | `src/shared/fork/slack-intake/`       | Settings, schedule and wake decision, holiday ICS parsing and cache rules, state, messages and detection, poller tick, hand-off text and chat reuse over a port, files, chat archive sweep and Markdown, channel watches (`slack-intake-watch*.ts`), hand-off queue, tests |
+| main     | `src/main/fork/slack-intake/`         | Slack Web API client, sealed token store, holiday calendar fetch, bot port, chat archive port, service loop and lock, control, RPC methods                                                                                                                                 |
+| renderer | `src/renderer/src/fork/slack-intake/` | Settings group, schedule row, host RPC client, host scope context, search entry, own string catalog (`locales/en.json`)                                                                                                                                                    |
+| cli      | `src/cli/fork/slack-intake/`          | Specs, flag help, handlers and handler group for `orca slack-intake`                                                                                                                                                                                                       |
 
 The hand-off reaches the runtime only through `SlackIntakeBotPort` (`slack-intake-handoff.ts`).
 `slack-intake-bot-port.ts` implements it with an `RpcDispatcher` over upstream's
@@ -323,6 +392,10 @@ pnpm test src/shared/fork/slack-intake/slack-intake-archive.test.ts
 pnpm test src/main/fork/slack-intake/slack-intake-chat-archive-port.test.ts
 pnpm test src/shared/fork/slack-intake/slack-intake-schedule.test.ts
 pnpm test src/main/fork/slack-intake/slack-intake-holiday-calendar.test.ts
+pnpm test src/shared/fork/slack-intake/slack-intake-watch.test.ts
+pnpm test src/shared/fork/slack-intake/slack-intake-watch-poller.test.ts
+pnpm test src/main/fork/slack-intake/slack-intake-watch-mail.test.ts
+pnpm test src/main/fork/slack-intake/slack-intake-watch-service.test.ts
 ```
 
 They cover detection of each kind through a fake Slack API (mentions; thread replies only after
@@ -341,6 +414,14 @@ Needs you or unreadable items, recent activity keep it), archive before delete, 
 or a chat that woke keeping the chat and no archive file, the 90-day cleanup, and the pointer in
 the next hand-off. `slack-intake-chat-archive-port.test.ts` runs the port on a test runtime with a
 bot: it reads a chat made by a real hand-off whole, sees a Needs you item, and deletes the chat.
+`slack-intake-watch-poller.test.ts` runs both passes over a fake Slack: window edges and the last read
+after the end, messages from before the watch, overlapping windows, a restart, the same windows set
+again, paging, a 429 in the middle of paging, one bot failing while the other keeps receiving, a
+message that is both mention and channel message, and watched threads (the 30-thread list, whose
+replies go where). `slack-intake-watch.test.ts` covers the change rules, old settings and state files
+and when to wake; `slack-intake-watch-mail.test.ts` the hand-off text of attachment-only and
+block-only messages; `slack-intake-watch-service.test.ts` the real poller and settings files over a
+fake Slack.
 `slack-intake-schedule.test.ts` covers the interval on a UTC clock read in KST (weekday window,
 its exclusive end, weekend, a holiday that starts at KST midnight), the next boundary (08:00 during
 a 10-minute wait, none on a holiday morning, Friday night to Monday), a DST zone, the wake decision

@@ -1,4 +1,4 @@
-import type { SlackIntakeKind } from './slack-intake-settings'
+import type { SlackIntakeMessageKind } from './slack-intake-settings'
 
 /** Slack messages as intake sees them, and the pure rules for keys, threads and merging. */
 
@@ -20,6 +20,8 @@ export type SlackRawMessage = {
   /** The posting bot, when the message carries a `bot_id`; search hits never do. */
   bot?: SlackBotIdentity | null
   text: string
+  /** Text, blocks, attachments and files, when more than `text`; search hits never have it. */
+  content?: string
 }
 
 /** A bot that posted a message: its `bot_id`, app name, and the `username` it posted under, if any. */
@@ -37,18 +39,38 @@ export type SlackDirectConversation = { id: string; type: 'im' | 'mpim' }
 
 export type SlackReadApi = {
   /** Newest first, page by page until a page reaches past `oldestSeconds`, at most `maxPages`. */
-  search: (query: string, oldestSeconds: number, maxPages: number) => Promise<SlackSearchHit[]>
+  search: (
+    query: string,
+    oldestSeconds: number,
+    maxPages: number,
+    /** Stops before `maxPages` once the hits so far are enough. */
+    enough?: (hits: readonly SlackSearchHit[]) => boolean
+  ) => Promise<SlackSearchHit[]>
   /** The thread's messages at or after `oldestTs` (the root may be included). */
-  replies: (channelId: string, threadTs: string, oldestTs: string) => Promise<SlackRawMessage[]>
+  replies: (
+    channelId: string,
+    threadTs: string,
+    oldestTs: string,
+    maxPages?: number
+  ) => Promise<SlackRawMessage[]>
   directConversations: () => Promise<SlackDirectConversation[]>
   /** Top-level messages at or after `oldestTs`. */
   history: (channelId: string, oldestTs: string) => Promise<SlackRawMessage[]>
+  /** One page of a channel's top-level messages in a range, both ends included; `nextCursor` null on
+   *  the last page. */
+  channelPage: (
+    channelId: string,
+    range: { oldestTs: string; latestTs: string; cursor: string | null }
+  ) => Promise<{ messages: SlackRawMessage[]; nextCursor: string | null }>
   /** Whether the user is a bot user (`users.info` `is_bot`). */
   isBotUser: (userId: string) => Promise<boolean>
+  userName: (userId: string) => Promise<string | null>
+  /** Needs `channels:read` (`groups:read` for a private channel). */
+  channelName: (channelId: string) => Promise<string | null>
 }
 
 export type SlackIntakeMessage = {
-  kind: SlackIntakeKind
+  kind: SlackIntakeMessageKind
   channelId: string
   channelName: string | null
   channelType: SlackChannelType
@@ -64,9 +86,11 @@ export type SlackIntakeMessage = {
   relayedBy?: string
   /** Why an app-posted message counts as a bot's: its author could not be checked. */
   botCheckError?: string
+  /** A watched channel's message that names the owner. */
+  mentionsOwner?: boolean
   text: string
   permalink: string | null
-  /** Thread and DM sources it was read from (`thread:<channel>/<ts>`, `dm:<channel>`). */
+  /** Sources it was read from (`thread:<channel>/<ts>`, `dm:<channel>`, a watch read's key). */
   sources: string[]
 }
 
@@ -78,6 +102,8 @@ export type SlackIntakeDetection = {
   problems: string[]
   /** Channels found unreadable this tick -> when; kept in the state, not reported as problems. */
   unreadable: Record<string, number>
+  /** Watch id -> what failed while following its channels' threads. */
+  watchProblems?: Record<string, string[]>
 }
 
 /** Slack errors that mean this token can never read the channel, rather than that reading failed. */
@@ -93,7 +119,12 @@ export function isSlackUnreadableChannelError(code: string): boolean {
   return UNREADABLE_CHANNEL_ERRORS.has(code)
 }
 
-const KIND_PRIORITY: Record<SlackIntakeKind, number> = { mention: 0, dm: 1, 'thread-reply': 2 }
+const KIND_PRIORITY: Record<SlackIntakeMessageKind, number> = {
+  channel: 0,
+  mention: 1,
+  dm: 2,
+  'thread-reply': 3
+}
 
 export function slackMessageKey(message: { channelId: string; ts: string }): string {
   return `${message.channelId}/${message.ts}`
@@ -128,7 +159,7 @@ export function slackMessagePermalink(
   return threadTs === ts ? base : `${base}?thread_ts=${threadTs}&cid=${channelId}`
 }
 
-/** Merges by `<channel>/<ts>`: a message found as several kinds is handed off once, as the first of mention, dm, thread-reply. */
+/** Merges by `<channel>/<ts>`: a message found as several kinds is handed off once, as the first of channel, mention, dm, thread-reply. */
 export function mergeSlackIntakeMessages(messages: SlackIntakeMessage[]): SlackIntakeMessage[] {
   const byKey = new Map<string, SlackIntakeMessage>()
   for (const message of messages) {

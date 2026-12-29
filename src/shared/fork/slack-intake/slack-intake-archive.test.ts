@@ -158,7 +158,7 @@ describe('Slack intake chat archive', () => {
       detect: async () => ({ messages: [message], checked: {}, problems: [], unreadable: {} }),
       handOff
     })
-    expect(handOff).toHaveBeenCalledWith(message, null, path)
+    expect(handOff).toHaveBeenCalledWith(message, null, path, null)
     expect(slackIntakeHandoffMail(message, { thread: [] }, path).body).toContain(
       `Earlier conversation archived at ${path}; read it for prior decisions.`
     )

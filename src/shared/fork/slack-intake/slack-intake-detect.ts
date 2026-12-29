@@ -9,12 +9,19 @@ import {
   mergeSlackIntakeMessages,
   slackMessagePermalink,
   takeRotating,
-  type SlackChannelType,
   type SlackDirectConversation,
   type SlackIntakeDetection,
   type SlackReadApi
 } from './slack-intake-message'
 import { SlackIntakeBotUsers } from './slack-intake-bot-users'
+import { maxSlackTs, SlackIntakeParticipation } from './slack-intake-participation'
+import {
+  SlackIntakeWatchDetector,
+  withoutSlackThreadNoise,
+  type SlackIntakeWatchDetectInput,
+  type SlackIntakeWatchDetection
+} from './slack-intake-watch-detect'
+import { slackWatchedChannels } from './slack-intake-watch-windows'
 import { applySlackRelayBots, SlackIntakeBotHits } from './slack-intake-relay'
 
 /**
@@ -30,10 +37,6 @@ import { applySlackRelayBots, SlackIntakeBotHits } from './slack-intake-relay'
  */
 
 export const SLACK_INTAKE_MENTION_SEARCH_PAGES = 3
-export const SLACK_INTAKE_PARTICIPATION_SEARCH_PAGES = 2
-export const SLACK_INTAKE_PARTICIPATION_LOOKBACK_SECONDS = 7 * 24 * 3600
-/** The participation search is re-run at most this often; new threads still start from the owner's reply. */
-export const SLACK_INTAKE_PARTICIPATION_REFRESH_MS = 5 * 60_000
 export const SLACK_INTAKE_MAX_WATCHED_THREADS = 30
 export const SLACK_INTAKE_THREAD_READS_PER_TICK = 10
 export const SLACK_INTAKE_DM_LIST_REFRESH_MS = 30 * 60_000
@@ -43,27 +46,15 @@ export const SLACK_INTAKE_HOT_DM_READS = 5
 /** Re-read a little before where a source was read through; the ledger drops repeats. */
 export const SLACK_INTAKE_SOURCE_OVERLAP_SECONDS = 60
 
-type WatchedThread = {
-  channelId: string
-  channelName: string | null
-  channelType: SlackChannelType
-  threadTs: string
-  /** The owner's newest message in it: a newly watched thread is read from here. */
-  ownerTs: string
-}
-
-type Participation = { at: number; threads: WatchedThread[]; hotDms: string[] }
-
-function maxTs(left: string, right: string): string {
-  return compareSlackTs(left, right) >= 0 ? left : right
-}
-
 function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 200)
 }
 
 export type SlackIntakeDetectInput = {
-  settings: Pick<SlackIntakeSettings, 'ownerUserId' | 'teamUrl' | 'kinds' | 'relayBotIds'>
+  settings: Pick<
+    SlackIntakeSettings,
+    'ownerUserId' | 'teamUrl' | 'kinds' | 'relayBotIds' | 'watches' | 'maxAgeHours'
+  >
   nowMs: number
   /** Mention search reads back to here (seconds). */
   mentionOldestSeconds: number
@@ -84,12 +75,13 @@ export type SlackIntakeDetectorOptions = {
 
 /** Holds the rotation cursors and short-lived caches between ticks; one per poller. */
 export class SlackIntakeDetector {
-  private participation: Participation | null = null
   private dms: { at: number; list: SlackDirectConversation[] } | null = null
   private threadCursor = 0
   private dmCursor = 0
   private readonly botUsers: SlackIntakeBotUsers
   private readonly botHits: SlackIntakeBotHits
+  private readonly participation: SlackIntakeParticipation
+  private readonly watches: SlackIntakeWatchDetector
 
   private readonly isTransient: (error: unknown) => boolean
   private readonly isUnreadable: (error: unknown) => boolean
@@ -104,6 +96,18 @@ export class SlackIntakeDetector {
     this.botHits = new SlackIntakeBotHits((channelId, threadTs, oldestTs) =>
       api.replies(channelId, threadTs, oldestTs)
     )
+    this.participation = new SlackIntakeParticipation((...query) => api.search(...query))
+    this.watches = new SlackIntakeWatchDetector(
+      api,
+      this.participation,
+      this.botUsers,
+      this.isTransient
+    )
+  }
+
+  /** The watched channels' own pass; `detect` reads everything else. */
+  detectWatches(input: SlackIntakeWatchDetectInput): Promise<SlackIntakeWatchDetection> {
+    return this.watches.detect(input)
   }
 
   async detect(input: SlackIntakeDetectInput): Promise<SlackIntakeDetection> {
@@ -132,12 +136,24 @@ export class SlackIntakeDetector {
       await guard('mentions', () => this.detectMentions(owner, input, detection))
       await this.botHits.identify(detection.messages, guard)
     }
-    if (kinds.has('thread-reply') || kinds.has('dm')) {
+    const watched = slackWatchedChannels(input.settings.watches)
+    if (kinds.has('thread-reply') || kinds.has('dm') || watched.size > 0) {
       // The participation search also names the DMs the owner is active in, read first.
-      await guard('thread participation', () => this.refreshParticipation(owner, input.nowMs))
+      await guard('thread participation', () =>
+        this.participation.refresh(owner, input.nowMs, watched)
+      )
     }
     if (kinds.has('thread-reply')) {
-      await this.detectThreadReplies(input, detection, guard)
+      await this.detectThreadReplies(input, watched, detection, guard)
+    }
+    if (watched.size > 0) {
+      const problems: Record<string, string[]> = {}
+      detection.watchProblems = problems
+      await this.watches.followThreads('closed', input, {
+        messages: detection.messages,
+        checked: detection.checked,
+        problems
+      })
     }
     if (kinds.has('dm')) {
       await guard('direct messages', () => this.detectDirectMessages(input, detection, guard))
@@ -145,6 +161,7 @@ export class SlackIntakeDetector {
     detection.messages = mergeSlackIntakeMessages(detection.messages)
     applySlackRelayBots(detection.messages, input.settings.relayBotIds)
     await this.botUsers.resolveAppAuthors(owner, input.nowMs, detection)
+    detection.messages = withoutSlackThreadNoise(detection.messages, owner, watched)
     return detection
   }
 
@@ -163,58 +180,19 @@ export class SlackIntakeDetector {
     }
   }
 
-  private async refreshParticipation(owner: string, nowMs: number): Promise<void> {
-    if (
-      this.participation &&
-      nowMs - this.participation.at < SLACK_INTAKE_PARTICIPATION_REFRESH_MS
-    ) {
-      return
-    }
-    const oldest = Math.floor(nowMs / 1000) - SLACK_INTAKE_PARTICIPATION_LOOKBACK_SECONDS
-    const hits = await this.api.search(
-      `from:<@${owner}>`,
-      oldest,
-      SLACK_INTAKE_PARTICIPATION_SEARCH_PAGES
-    )
-    const threads = new Map<string, WatchedThread>()
-    const hotDms = new Map<string, string>()
-    for (const hit of hits) {
-      if (hit.userId !== owner || slackTsSeconds(hit.ts) < oldest) {
-        continue
-      }
-      if (hit.channelType !== 'channel') {
-        hotDms.set(hit.channelId, maxTs(hotDms.get(hit.channelId) ?? hit.ts, hit.ts))
-      }
-      const key = `${hit.channelId}/${hit.threadTs}`
-      const seen = threads.get(key)
-      threads.set(key, {
-        channelId: hit.channelId,
-        channelName: hit.channelName ?? seen?.channelName ?? null,
-        channelType: hit.channelType,
-        threadTs: hit.threadTs,
-        ownerTs: seen ? maxTs(seen.ownerTs, hit.ts) : hit.ts
-      })
-    }
-    const newestFirst = <T>(entries: [T, string][]): T[] =>
-      entries.sort((left, right) => compareSlackTs(right[1], left[1])).map(([value]) => value)
-    this.participation = {
-      at: nowMs,
-      threads: newestFirst([...threads.values()].map((thread) => [thread, thread.ownerTs])),
-      hotDms: newestFirst([...hotDms.entries()])
-    }
-  }
-
   private async detectThreadReplies(
     input: SlackIntakeDetectInput,
+    watchedChannels: ReadonlySet<string>,
     detection: SlackIntakeDetection,
     guard: (label: string, run: () => Promise<void>) => Promise<void>
   ): Promise<void> {
     const unreadable = (channelId: string): boolean =>
       detection.unreadable[channelId] !== undefined ||
       isSlackChannelUnreadable(input.unreadable, channelId, input.nowMs)
-    // Unreadable channels give up their watch slots to threads that can be read.
-    const watched = (this.participation?.threads ?? [])
-      .filter((thread) => !unreadable(thread.channelId))
+    // Unreadable channels give up their slots to threads that can be read; watched channels' threads
+    // are followed apart.
+    const watched = this.participation.threads
+      .filter((thread) => !watchedChannels.has(thread.channelId) && !unreadable(thread.channelId))
       .slice(0, SLACK_INTAKE_MAX_WATCHED_THREADS)
     const [threads, next] = takeRotating(
       watched,
@@ -230,7 +208,7 @@ export class SlackIntakeDetector {
       const source = `thread:${thread.channelId}/${thread.threadTs}`
       const cursor = input.sources[source]
       // A newly watched thread is read from the owner's own newest message in it.
-      const oldest = maxTs(input.floorTs, cursor ? overlapBefore(cursor) : thread.ownerTs)
+      const oldest = maxSlackTs(input.floorTs, cursor ? overlapBefore(cursor) : thread.ownerTs)
       await guard('thread replies', async () => {
         let replies: Awaited<ReturnType<SlackReadApi['replies']>>
         try {
@@ -276,7 +254,7 @@ export class SlackIntakeDetector {
       this.dms = { at: input.nowMs, list: await this.api.directConversations() }
     }
     const byId = new Map(this.dms.list.map((dm) => [dm.id, dm]))
-    const hot = (this.participation?.hotDms ?? [])
+    const hot = this.participation.hotDms
       .map((id) => byId.get(id))
       .filter((dm): dm is SlackDirectConversation => dm !== undefined)
       .slice(0, SLACK_INTAKE_HOT_DM_READS)
@@ -291,7 +269,7 @@ export class SlackIntakeDetector {
     for (const dm of [...hot, ...rotated]) {
       const source = `dm:${dm.id}`
       const cursor = input.sources[source]
-      const oldest = cursor ? maxTs(input.floorTs, overlapBefore(cursor)) : input.floorTs
+      const oldest = cursor ? maxSlackTs(input.floorTs, overlapBefore(cursor)) : input.floorTs
       await guard('direct messages', async () => {
         for (const raw of await this.api.history(dm.id, oldest)) {
           if (compareSlackTs(raw.ts, oldest) < 0) {
