@@ -1,3 +1,4 @@
+import { ORCHESTRATION_SESSION_CALLER_ERROR_CODES } from '../../orchestration/orchestration-session-caller-codes'
 import { errorCode } from './slack-intake-json'
 import { isSlackDirectConversation, type SlackIntakeMessage } from './slack-intake-message'
 import {
@@ -16,7 +17,7 @@ import { slackIntakeArchivePointer } from './slack-intake-archive'
 /** What the hand-off needs from the Orca runtime: `orchestration send --to bot:<name> --type handoff`, in process. */
 export type SlackIntakeBotPort = {
   /** `chatId` null starts a new chat (`--chat new`); resolves with the chat it landed in when Orca names it.
-   *  Rejects with code `bot_chat_not_found` when `chatId` is no longer one of the bot's chats. */
+   *  Rejects with a `SLACK_INTAKE_CHAT_*` code, nothing sent, when `chatId` can take no more mail. */
   send: (input: {
     bot: string
     chatId: string | null
@@ -35,6 +36,16 @@ export const SLACK_INTAKE_WATCH_TEXT_LIMIT = 12_000
 
 /** The runtime's refusal when `--chat` names a chat the bot no longer has. */
 export const SLACK_INTAKE_CHAT_GONE = 'bot_chat_not_found'
+/** The port's own: a person closed the chat. */
+export const SLACK_INTAKE_CHAT_CLOSED = 'slack_intake_chat_closed'
+/** The runtime's refusal of a chat no session runs or can be proven to run; raised before mail is stored. */
+export const SLACK_INTAKE_CHAT_UNREACHABLE = ORCHESTRATION_SESSION_CALLER_ERROR_CODES.notLive
+
+const CHAT_ENDED: ReadonlyMap<string | null, string> = new Map([
+  [SLACK_INTAKE_CHAT_GONE, 'is gone'],
+  [SLACK_INTAKE_CHAT_CLOSED, 'was closed'],
+  [SLACK_INTAKE_CHAT_UNREACHABLE, 'cannot be reached']
+])
 
 const KIND_LABEL: Record<SlackIntakeMessageKind, string> = {
   channel: 'message',
@@ -176,7 +187,7 @@ export function slackIntakeHandoffMail(
   return { subject: subject.slice(0, 120), body }
 }
 
-/** Sends to the thread's earlier chat when there is one, else (or once it is gone) to a new chat. */
+/** Sends to the thread's earlier chat when there is one, else (or once it has ended) to a new chat. */
 export async function handOffSlackMessage(input: {
   message: SlackIntakeMessage
   context: SlackHandOffContext
@@ -198,10 +209,11 @@ export async function handOffSlackMessage(input: {
     try {
       sent = { chatId: (await send(input.chatId)).chatId ?? input.chatId }
     } catch (error) {
-      if (errorCode(error) !== SLACK_INTAKE_CHAT_GONE) {
+      const ended = CHAT_ENDED.get(errorCode(error) ?? null)
+      if (!ended) {
         throw error
       }
-      note = ` (its earlier chat ${input.chatId} is gone)`
+      note = ` (its earlier chat ${input.chatId} ${ended})`
       sent = await send(null)
     }
   } else {
