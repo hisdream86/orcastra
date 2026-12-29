@@ -34,7 +34,19 @@ const SettingsPatch = lazyZodSchema(() =>
           holidays: z.enum(['kr', 'none'])
         })
         .partial()
-        .nullable()
+        .nullable(),
+      // One watch to add, change or remove; the runtime refuses bad values by name.
+      watch: z.object({
+        id: z.string().max(200),
+        remove: z.boolean().optional(),
+        mustExist: z.boolean().optional(),
+        channelIds: z.array(z.string().max(200)).max(1000).optional(),
+        bot: z.string().max(200).optional(),
+        windows: z
+          .array(z.object({ start: z.string().max(100), end: z.string().max(100) }))
+          .max(1000)
+          .optional()
+      })
     })
     .partial()
 )

@@ -1,5 +1,5 @@
-import { jsonArray, jsonRecord } from './slack-intake-json'
-import { isSlackIntakeKind, type SlackIntakeKind } from './slack-intake-settings'
+import { jsonArray, jsonRecord, jsonString } from './slack-intake-json'
+import { isSlackIntakeMessageKind, type SlackIntakeMessageKind } from './slack-intake-settings'
 
 /** Poller state in `<userData>/fork-slack-intake-state.json`: cursors, dedup ledger, thread chats and recent outcomes. */
 
@@ -9,7 +9,7 @@ export type SlackIntakeOutcome = {
   /** `<channel>/<message ts>`. */
   key: string
   at: number
-  kind: SlackIntakeKind
+  kind: SlackIntakeMessageKind
   channelId: string
   channelName: string | null
   ts: string
@@ -46,6 +46,19 @@ export type SlackIntakeArchiveState = {
   failures: Record<string, SlackIntakeArchiveFailure>
 }
 
+/** One channel in one watch window. */
+export type SlackIntakeWatchRead = {
+  /** Read through here, at most the window's end, with nothing left waiting for a hand-off. */
+  readTs: string | null
+  /** When the last whole read started. */
+  readAt: number | null
+  /** When it was last tried. */
+  at: number
+  error: string | null
+}
+
+export type SlackIntakeWatchHealth = { lastReadAt: number | null; lastError: string | null }
+
 export type SlackIntakeState = {
   /** Newest handled message ts; the mention search window starts an overlap before it. */
   watermarkTs: string | null
@@ -53,6 +66,9 @@ export type SlackIntakeState = {
   startedTs: string | null
   /** Handled `<channel>/<ts>` -> when; pruned once older than the max age. */
   handled: Record<string, number>
+  /** Handled keys that were only passed over (a bot's mention, say) -> when. A channel watch hands
+   *  these off all the same, once. */
+  skipped: Record<string, number>
   /** Failed hand-offs per key; retried each tick until the cap. */
   failures: Record<string, number>
   /** Thread and DM sources (`thread:<channel>/<ts>`, `dm:<channel>`) -> ts read through with nothing left pending. */
@@ -63,6 +79,13 @@ export type SlackIntakeState = {
    *  found; their threads are not read until the entry expires. */
   unreadable: Record<string, number>
   archive: SlackIntakeArchiveState
+  /** `watch:<id>@<window start ms>/<channel>` -> how far that window's channel was read. */
+  watchReads: Record<string, SlackIntakeWatchRead>
+  /** Watch id -> its last read and error. */
+  watchHealth: Record<string, SlackIntakeWatchHealth>
+  /** Names of watched channels, once known. */
+  channelNames: Record<string, string>
+  lastWatchPollAt: number | null
   lastPollAt: number | null
   lastSuccessAt: number | null
   lastError: string | null
@@ -76,6 +99,10 @@ export type SlackIntakeState = {
 export const SLACK_INTAKE_RECENT_LIMIT = 50
 /** Skipped rows kept among the recent ones, so skips never push hand-offs and failures out. */
 export const SLACK_INTAKE_RECENT_SKIPPED_LIMIT = 20
+/** Watched-channel rows kept among them, so a burst of alerts never pushes conversations out. */
+export const SLACK_INTAKE_RECENT_CHANNEL_LIMIT = 20
+/** Longer than any max age, so a pruned read is one whose window is out of reach. */
+export const SLACK_INTAKE_WATCH_READ_TTL_MS = 8 * 24 * 3600 * 1000
 /** A thread quiet this long starts a new bot chat; also bounds the map. */
 export const SLACK_INTAKE_THREAD_CHAT_TTL_MS = 30 * 24 * 3600 * 1000
 export const SLACK_INTAKE_THREAD_CHAT_LIMIT = 500
@@ -89,6 +116,7 @@ export const EMPTY_SLACK_INTAKE_STATE: SlackIntakeState = {
   watermarkTs: null,
   startedTs: null,
   handled: {},
+  skipped: {},
   failures: {},
   sources: {},
   threadChats: {},
@@ -102,6 +130,10 @@ export const EMPTY_SLACK_INTAKE_STATE: SlackIntakeState = {
     recentPaths: [],
     failures: {}
   },
+  watchReads: {},
+  watchHealth: {},
+  channelNames: {},
+  lastWatchPollAt: null,
   lastPollAt: null,
   lastSuccessAt: null,
   lastError: null,
@@ -162,6 +194,31 @@ function threadChatRecord(value: unknown): Record<string, SlackIntakeThreadChat>
   return chats
 }
 
+function watchReadRecord(value: unknown): Record<string, SlackIntakeWatchRead> {
+  const reads: Record<string, SlackIntakeWatchRead> = {}
+  for (const [key, raw] of Object.entries(jsonRecord(value))) {
+    const { readTs, readAt, at, error } = jsonRecord(raw)
+    if (typeof at === 'number') {
+      reads[key] = {
+        readTs: isSlackTs(readTs) ? readTs : null,
+        readAt: nullableNumber(readAt),
+        at,
+        error: jsonString(error)
+      }
+    }
+  }
+  return reads
+}
+
+function watchHealthRecord(value: unknown): Record<string, SlackIntakeWatchHealth> {
+  return Object.fromEntries(
+    Object.entries(jsonRecord(value)).map(([id, raw]) => {
+      const { lastReadAt, lastError } = jsonRecord(raw)
+      return [id, { lastReadAt: nullableNumber(lastReadAt), lastError: jsonString(lastError) }]
+    })
+  )
+}
+
 function nullableNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
@@ -209,7 +266,7 @@ function isOutcome(value: unknown): value is SlackIntakeOutcome {
   return (
     typeof entry.key === 'string' &&
     typeof entry.at === 'number' &&
-    isSlackIntakeKind(entry.kind) &&
+    isSlackIntakeMessageKind(entry.kind) &&
     typeof entry.channelId === 'string' &&
     typeof entry.ts === 'string' &&
     typeof entry.threadTs === 'string' &&
@@ -226,11 +283,20 @@ export function normalizeSlackIntakeState(value: unknown): SlackIntakeState {
     // A state from before startedTs existed began no later than its watermark.
     startedTs: isSlackTs(raw.startedTs) ? raw.startedTs : watermarkTs,
     handled: numberRecord(raw.handled),
+    skipped: numberRecord(raw.skipped),
     failures: numberRecord(raw.failures),
     sources: tsRecord(raw.sources),
     threadChats: threadChatRecord(raw.threadChats),
     unreadable: numberRecord(raw.unreadable),
     archive: normalizeArchiveState(raw.archive),
+    watchReads: watchReadRecord(raw.watchReads),
+    watchHealth: watchHealthRecord(raw.watchHealth),
+    channelNames: Object.fromEntries(
+      Object.entries(jsonRecord(raw.channelNames)).filter(
+        (entry): entry is [string, string] => typeof entry[1] === 'string'
+      )
+    ),
+    lastWatchPollAt: nullableNumber(raw.lastWatchPollAt),
     lastPollAt: nullableNumber(raw.lastPollAt),
     lastSuccessAt: nullableNumber(raw.lastSuccessAt),
     lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
@@ -247,8 +313,11 @@ export function withRecentOutcome(
   // A retried message keeps one row: its latest outcome.
   const rest = state.recent.filter((entry) => entry.key !== outcome.key)
   let skipped = 0
-  const recent = [outcome, ...rest].filter(
-    (entry) => entry.action !== 'skipped' || ++skipped <= SLACK_INTAKE_RECENT_SKIPPED_LIMIT
+  let channel = 0
+  const recent = [outcome, ...rest].filter((entry) =>
+    entry.action === 'skipped'
+      ? ++skipped <= SLACK_INTAKE_RECENT_SKIPPED_LIMIT
+      : entry.kind !== 'channel' || ++channel <= SLACK_INTAKE_RECENT_CHANNEL_LIMIT
   )
   return { ...state, recent: recent.slice(0, SLACK_INTAKE_RECENT_LIMIT) }
 }

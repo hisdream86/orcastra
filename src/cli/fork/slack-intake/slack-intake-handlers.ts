@@ -25,33 +25,12 @@ import {
   slackIntakeUnreadableChannels,
   type SlackIntakeStatus
 } from '../../../shared/fork/slack-intake/slack-intake-status'
-
-/** `orca slack-intake …` talks to the runtime's fork RPC methods, so it works for a paired server too. */
+import { slackIntakeWatchLines } from '../../../shared/fork/slack-intake/slack-intake-watch-status'
+import { callSlackIntake, time, utc } from './slack-intake-rpc-call'
+import { FORK_SLACK_INTAKE_WATCH_HANDLERS } from './slack-intake-watch-handlers'
 
 async function call(context: HandlerContext, method: string, params?: unknown): Promise<void> {
-  try {
-    const result =
-      params === undefined
-        ? await context.client.call<SlackIntakeStatus>(method)
-        : await context.client.call<SlackIntakeStatus>(method, params)
-    printResult(result, context.json, formatStatus)
-  } catch (error) {
-    if (error instanceof RuntimeClientError && error.code === 'method_not_found') {
-      throw new RuntimeClientError(
-        'incompatible_runtime',
-        'This Orca runtime has no Slack intake. It needs an Orcastra build.'
-      )
-    }
-    throw error
-  }
-}
-
-function time(ms: number | null): string {
-  return ms === null ? 'never' : new Date(ms).toISOString().replace('T', ' ').slice(0, 19)
-}
-
-function utc(ms: number): string {
-  return `${time(ms).slice(0, 16)} UTC`
+  printResult(await callSlackIntake(context, method, params), context.json, formatStatus)
 }
 
 function archiveLines(status: SlackIntakeStatus): string[] {
@@ -85,6 +64,7 @@ export function formatStatus(status: SlackIntakeStatus): string {
     `Max age ${settings.maxAgeHours}h`,
     `Excluded users: ${settings.excludeUserIds.join(', ') || 'none'}`,
     `Relay bots: ${settings.relayBotIds?.join(', ') || 'none'}`,
+    ...slackIntakeWatchLines(status.watches ?? [], utc),
     `Last poll: ${time(state.lastPollAt)} · last success: ${time(state.lastSuccessAt)}`,
     ...(state.lastError ? [`Last error: ${state.lastError}`] : []),
     ...(unreadable > 0
@@ -200,6 +180,7 @@ function scheduleFlags(context: HandlerContext): Partial<SlackIntakeSchedule> | 
 }
 
 export const FORK_SLACK_INTAKE_HANDLERS: Record<string, CommandHandler> = {
+  ...FORK_SLACK_INTAKE_WATCH_HANDLERS,
   'slack-intake status': (context) => call(context, FORK_SLACK_INTAKE_RPC.status),
   'slack-intake enable': (context) =>
     call(context, FORK_SLACK_INTAKE_RPC.configure, { enabled: true }),

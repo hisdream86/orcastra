@@ -1,5 +1,10 @@
 import { jsonRecord } from './slack-intake-json'
 import {
+  normalizeSlackIntakeBotName,
+  normalizeSlackIntakeWatches,
+  type SlackIntakeWatch
+} from './slack-intake-watch'
+import {
   boundedPollSeconds,
   normalizeSlackIntakeSchedule,
   SLACK_INTAKE_DEFAULT_HOLIDAYS,
@@ -19,6 +24,13 @@ export const SLACK_INTAKE_KINDS: readonly SlackIntakeKind[] = ['mention', 'threa
 
 export function isSlackIntakeKind(value: unknown): value is SlackIntakeKind {
   return SLACK_INTAKE_KINDS.some((kind) => kind === value)
+}
+
+/** What a message was found as; `channel`, a new message of a watched channel, is not a switch. */
+export type SlackIntakeMessageKind = SlackIntakeKind | 'channel'
+
+export function isSlackIntakeMessageKind(value: unknown): value is SlackIntakeMessageKind {
+  return value === 'channel' || isSlackIntakeKind(value)
 }
 
 /** Non-secret settings, stored in `<userData>/fork-slack-intake-settings.json`; the token is sealed apart. */
@@ -42,6 +54,8 @@ export type SlackIntakeSettings = {
   handoffBot: string
   /** Kinds that are detected, in SLACK_INTAKE_KINDS order. */
   kinds: SlackIntakeKind[]
+  /** Channels whose every new message goes to their own bot during set windows (default: none). */
+  watches: SlackIntakeWatch[]
 }
 
 export const SLACK_INTAKE_MAX_AGE_HOURS_LIMIT = 24 * 7
@@ -57,7 +71,8 @@ export const DEFAULT_SLACK_INTAKE_SETTINGS: SlackIntakeSettings = {
   relayBotIds: [],
   maxAgeHours: 24,
   handoffBot: SLACK_INTAKE_DEFAULT_BOT,
-  kinds: [...SLACK_INTAKE_KINDS]
+  kinds: [...SLACK_INTAKE_KINDS],
+  watches: []
 }
 
 const SLACK_USER_ID = /^[UW][A-Z0-9]{6,}$/
@@ -93,16 +108,6 @@ function boundedInteger(value: unknown, min: number, max: number, fallback: numb
     : fallback
 }
 
-/** A bot is named as `orca bot list` prints it; control characters never reach an address. */
-function botName(value: unknown): string | null {
-  if (typeof value !== 'string') {
-    return null
-  }
-  const name = value.trim().replace(/^bot:/i, '').trim()
-  const control = [...name].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
-  return name && name.length <= 80 && !control ? name : null
-}
-
 function kindList(value: unknown): SlackIntakeKind[] | null {
   return Array.isArray(value) ? SLACK_INTAKE_KINDS.filter((kind) => value.includes(kind)) : null
 }
@@ -134,17 +139,19 @@ export function normalizeSlackIntakeSettings(value: unknown): SlackIntakeSetting
       SLACK_INTAKE_MAX_AGE_HOURS_LIMIT,
       defaults.maxAgeHours
     ),
-    handoffBot: botName(input.handoffBot) ?? defaults.handoffBot,
-    kinds: kindList(input.kinds) ?? [...defaults.kinds]
+    handoffBot: normalizeSlackIntakeBotName(input.handoffBot) ?? defaults.handoffBot,
+    kinds: kindList(input.kinds) ?? [...defaults.kinds],
+    watches: normalizeSlackIntakeWatches(input.watches)
   }
 }
 
-/** Fields a caller may change; ownerUserId and teamUrl come only from auth.test. `schedule`
+/** Fields a caller may change; ownerUserId and teamUrl come only from auth.test, and watches only
+ *  change through applySlackIntakeWatchChange, which refuses bad values. `schedule`
  *  null clears it; an object changes only the fields it names, starting from the current
  *  schedule or, when there is none, this host's timezone, the fixed interval, no windows and no
  *  holidays. `addRelayBotIds` and `removeRelayBotIds` change the relay list in place. */
 export type SlackIntakeSettingsPatch = Partial<
-  Omit<SlackIntakeSettings, 'ownerUserId' | 'teamUrl' | 'schedule'>
+  Omit<SlackIntakeSettings, 'ownerUserId' | 'teamUrl' | 'schedule' | 'watches'>
 > & {
   schedule?: Partial<SlackIntakeSchedule> | null
   addRelayBotIds?: string[]
@@ -162,6 +169,7 @@ export function applySlackIntakeSettingsPatch(
   const {
     ownerUserId: _owner,
     teamUrl: _team,
+    watches: _watches,
     schedule,
     addRelayBotIds,
     removeRelayBotIds,

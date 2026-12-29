@@ -173,10 +173,11 @@ function errorText(error: unknown): string {
 /** The chats whose last hand-off is old enough, oldest first. */
 export function slackIntakeArchiveCandidates(
   state: Pick<SlackIntakeState, 'threadChats'>,
-  nowMs: number
+  nowMs: number,
+  isOpen: (threadKey: string) => boolean = () => false
 ): [string, SlackIntakeThreadChat][] {
   return Object.entries(state.threadChats)
-    .filter(([, chat]) => nowMs - chat.at >= SLACK_INTAKE_ARCHIVE_IDLE_MS)
+    .filter(([key, chat]) => nowMs - chat.at >= SLACK_INTAKE_ARCHIVE_IDLE_MS && !isOpen(key))
     .sort(([, left], [, right]) => left.at - right.at)
     .slice(0, SLACK_INTAKE_ARCHIVES_PER_SWEEP)
 }
@@ -195,6 +196,8 @@ export type SlackIntakeArchiveSweepDeps = {
   teamUrl: string | null
   root: string
   port: SlackIntakeChatArchivePort
+  /** Chats kept however quiet, such as an open watch window's. */
+  isOpen?: (threadKey: string) => boolean
   /** Persist after each archived chat, so a crash never forgets an archive it made. */
   save?: (state: SlackIntakeState) => Promise<void>
 }
@@ -211,7 +214,7 @@ export async function runSlackIntakeArchiveSweep(
     state = { ...state, threadChats }
     delete failures[key]
   }
-  for (const [key, chat] of slackIntakeArchiveCandidates(state, nowMs)) {
+  for (const [key, chat] of slackIntakeArchiveCandidates(state, nowMs, deps.isOpen)) {
     let written: string | null = null
     try {
       const verdict = slackIntakeArchiveVerdict(await port.facts(chat.chatId), nowMs)

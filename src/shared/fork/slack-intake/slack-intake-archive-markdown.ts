@@ -1,5 +1,6 @@
 import type { SlackIntakeChatTranscript } from './slack-intake-archive'
 import { slackMessagePermalink } from './slack-intake-message'
+import { parseSlackIntakeWatchChatKey } from './slack-intake-watch-windows'
 import { slackTsFromMillis, type SlackIntakeThreadChat } from './slack-intake-state'
 
 /** An archived chat as Markdown: where in Slack it came from, then every message in order. */
@@ -22,13 +23,19 @@ function handOffLines(transcript: SlackIntakeChatTranscript, pattern: RegExp): s
   )
 }
 
-/** `<channel>-<thread ts>.md`, or `<channel>-dm-<first ts>.md` for a DM conversation. */
+/** `<channel>-<thread ts>.md`, `<channel>-dm-<first ts>.md` for a DM conversation, or
+ *  `watch-<id>-<window start>.md` for a watch window. */
 export function slackIntakeArchiveFileName(
   threadKey: string,
   transcript: SlackIntakeChatTranscript,
   chat: SlackIntakeThreadChat
 ): string {
-  const [channelId, threadTs] = threadKey.split('/')
+  const watch = parseSlackIntakeWatchChatKey(threadKey)
+  if (watch && 'windowStartMs' in watch) {
+    const start = new Date(watch.windowStartMs).toISOString().slice(0, 16).replace(/[-:]/g, '')
+    return `watch-${safe(watch.watchId)}-${start}.md`
+  }
+  const [channelId, threadTs] = watch ? [watch.channelId, watch.threadTs] : threadKey.split('/')
   if (threadTs) {
     return `${safe(channelId)}-${safe(threadTs)}.md`
   }
@@ -49,14 +56,22 @@ export function formatSlackIntakeArchive(input: {
   nowMs: number
 }): string {
   const { threadKey, chatId, teamUrl, transcript } = input
-  const [channelId, threadTs] = threadKey.split('/')
+  const watch = parseSlackIntakeWatchChatKey(threadKey)
+  const [channelId, threadTs] = watch
+    ? 'channelId' in watch
+      ? [watch.channelId, watch.threadTs]
+      : ['several', undefined]
+    : threadKey.split('/')
+  const window = watch && 'windowStartMs' in watch ? watch : null
   const channelNames = handOffLines(transcript, /^channel: \S+ \((.+)\)$/gm)
   const permalinks = [...new Set(handOffLines(transcript, /^permalink: (https?:\/\/\S+)$/gm))]
-  const home = threadTs
-    ? slackMessagePermalink(teamUrl, channelId, threadTs, threadTs)
-    : teamUrl
-      ? `${teamUrl.replace(/\/+$/, '')}/archives/${channelId}`
-      : null
+  const home = window
+    ? `watch ${window.watchId}, window from ${utc(window.windowStartMs)}`
+    : threadTs
+      ? slackMessagePermalink(teamUrl, channelId, threadTs, threadTs)
+      : teamUrl
+        ? `${teamUrl.replace(/\/+$/, '')}/archives/${channelId}`
+        : null
   const times = transcript.entries.flatMap((entry) => (entry.at === null ? [] : [entry.at]))
   const lines = [
     `# Slack ${threadTs ? 'thread' : 'conversation'} ${channelNames[0] ?? channelId}`,

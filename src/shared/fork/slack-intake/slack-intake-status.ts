@@ -16,6 +16,7 @@ import {
   slackIntakeWeekdayName
 } from './slack-intake-schedule-syntax'
 import type { SlackIntakeSettings } from './slack-intake-settings'
+import type { SlackIntakeWatchStatus } from './slack-intake-watch-status'
 import type {
   SlackIntakeArchiveState,
   SlackIntakeOutcome,
@@ -38,10 +39,23 @@ export type SlackIntakeStatus = {
   poller: SlackIntakePollerStatus
   /** The interval now and why; missing from runtimes built before schedules existed. */
   plan?: SlackIntakePollPlanStatus
+  /** Missing from runtimes built before channel watches existed. */
+  watches?: SlackIntakeWatchStatus[]
   /** `unreadable`, `archive` and `backoffUntil` are missing from runtimes built before they existed. */
   state: Omit<
     SlackIntakeState,
-    'handled' | 'failures' | 'sources' | 'threadChats' | 'unreadable' | 'archive' | 'backoffUntil'
+    | 'handled'
+    | 'skipped'
+    | 'failures'
+    | 'sources'
+    | 'threadChats'
+    | 'unreadable'
+    | 'archive'
+    | 'watchReads'
+    | 'watchHealth'
+    | 'channelNames'
+    | 'lastWatchPollAt'
+    | 'backoffUntil'
   > &
     Partial<Pick<SlackIntakeState, 'unreadable' | 'backoffUntil'>> & {
       archive?: SlackIntakeArchiveStatus
